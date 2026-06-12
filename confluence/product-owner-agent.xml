@@ -1,0 +1,414 @@
+<ac:structured-macro ac:name="details" ac:schema-version="1">
+  <ac:rich-text-body>
+    <table>
+      <tbody>
+        <tr><th>Status</th><td><ac:structured-macro ac:name="status" ac:schema-version="1"><ac:parameter ac:name="colour">Yellow</ac:parameter><ac:parameter ac:name="title">IN REVIEW</ac:parameter></ac:structured-macro></td></tr>
+        <tr><th>Doc type</th><td>Design document (intent and decisions; companion spec to follow)</td></tr>
+        <tr><th>Owner</th><td>[owner @mention]</td></tr>
+        <tr><th>Reviewers</th><td>PM, EM, domain tech leads</td></tr>
+        <tr><th>Last updated</th><td>2026-06-12</td></tr>
+        <tr><th>Companion artifacts</th><td>Architecture diagram (mermaid), ER model, sequence diagram</td></tr>
+      </tbody>
+    </table>
+  </ac:rich-text-body>
+</ac:structured-macro>
+
+<ac:structured-macro ac:name="info" ac:schema-version="1">
+  <ac:rich-text-body>
+    <p><strong>TL;DR</strong> — A Product Agent decomposes signed design docs into a dependency-aware DAG of domain epics. Domain Agents expand epics into enriched <em>issue drafts</em>; a quality gate with a confidence dial promotes drafts to Jira through a single write principal. Status truth flows back from Jira webhooks, not agent claims. Topology is hub-and-spoke with shared state — deliberately <strong>not</strong> an agent mesh.</p>
+  </ac:rich-text-body>
+</ac:structured-macro>
+
+<ac:structured-macro ac:name="toc" ac:schema-version="1">
+  <ac:parameter ac:name="maxLevel">2</ac:parameter>
+</ac:structured-macro>
+
+<h1>Overview</h1>
+<p>The system automates the path from a written requirement to enriched issues in Jira. A Product Agent decomposes approved design docs into a dependency-aware graph of domain-scoped epics. Domain Agents expand epics into issue drafts, enrich them with domain context, and a promotion step writes approved drafts to Jira. A shared Work Ledger and event feed give the Product Agent continuous, accurate awareness of work status — including changes made by humans directly in Jira — so it can re-plan, re-prioritize, and unblock downstream work without polling other agents.</p>
+<p>Unlike a peer-to-peer agent mesh, this design is deliberately <strong>hierarchical with shared state</strong>. Agents do not coordinate with each other directly; all cross-domain coordination flows through dependency edges in the Work Ledger.</p>
+
+<h1>Architecture Principles</h1>
+
+<h2>Hub-and-spoke orchestration, not mesh</h2>
+<p>The Product Agent is the single decomposition and planning authority. Domain Agents are stateless workers with a narrow contract: receive an epic, produce enriched issue drafts, emit lifecycle events.</p>
+<ul>
+  <li>Domain Agents never message each other directly</li>
+  <li>Cross-domain dependencies are edges in the epic DAG, owned by the Product Agent</li>
+  <li>Adding a domain means registering one new agent, not N new communication paths</li>
+</ul>
+
+<h2>Jira is the source of truth for status</h2>
+<ac:structured-macro ac:name="warning" ac:schema-version="1">
+  <ac:rich-text-body>
+    <p>Once issues exist in Jira, humans work on them — dragging, blocking, reassigning. <strong>Agent self-reported status diverges from reality the moment a human touches a ticket.</strong> Status flows back via Jira webhooks; agent lifecycle events report agent task progress only.</p>
+  </ac:rich-text-body>
+</ac:structured-macro>
+<ul>
+  <li>Issue and epic <strong>content and status</strong> live in Jira</li>
+  <li>The Work Ledger stores <strong>structure</strong> (the DAG, dependencies, drafts, refs) — never mirrored issue bodies</li>
+</ul>
+
+<h2>Design docs are the input format</h2>
+<ac:structured-macro ac:name="tip" ac:schema-version="1">
+  <ac:rich-text-body>
+    <p>Output quality is bounded by written context. Teams with stale Context Packs get visibly worse issues — a self-enforcing freshness incentive that documentation culture alone has never produced.</p>
+  </ac:rich-text-body>
+</ac:structured-macro>
+<ul>
+  <li>The Product Agent decomposes from a <strong>signed design doc</strong>, not a chat transcript</li>
+  <li>Each Domain Agent receives a versioned <strong>Context Pack</strong> at dispatch (ADRs, API conventions, naming standards, architecture overviews)</li>
+  <li>The Product Agent drafts design-doc updates from grill sessions; a human reviews and signs</li>
+</ul>
+
+<h2>A2A as the agent contract</h2>
+<p>Domain Agents are exposed behind the A2A protocol — agent cards for capability discovery and the standard task lifecycle (<code>submitted → working → completed | failed</code>). This keeps the agent interface stable if domain teams later own and implement their agents on different stacks. The protocol is the contract; the topology remains hub-and-spoke.</p>
+
+<h1>System Components</h1>
+
+<ac:structured-macro ac:name="note" ac:schema-version="1">
+  <ac:rich-text-body>
+    <p>Diagram source below renders with the Mermaid plugin if installed in this Confluence instance; otherwise attach the SVG export from <code>agent_system_design_v2.mermaid</code>.</p>
+  </ac:rich-text-body>
+</ac:structured-macro>
+
+<ac:structured-macro ac:name="code" ac:schema-version="1">
+  <ac:parameter ac:name="title">System flow (mermaid source)</ac:parameter>
+  <ac:parameter ac:name="language">text</ac:parameter>
+  <ac:plain-text-body><![CDATA[flowchart TD
+    REQ["Raw Requirement"] --> GRILL{"Grill Session<br/>product agent <-> human<br/>(checkpoint 1: decomposition)"}
+    GRILL --> DOC["Signed Design Doc"]
+    DOC --> KNOW["Knowledge Layer<br/>design docs + context packs"]
+    DOC --> PA["Product Agent"]
+
+    PA -->|"write epic DAG"| LEDGER[("Work Ledger")]
+    LEDGER -->|"eligible epics"| PA
+    PA ==>|"eligible epics"| ORCH["Orchestrator<br/>routing - retries - audit"]
+    ORCH ==>|"A2A task"| DA["Domain Agents"]
+    KNOW -.->|"context pack<br/>pinned on dispatch"| DA
+
+    DA ==>|"issue drafts"| QG{"Quality Gate<br/>checks + confidence threshold<br/>(checkpoint 2: promotion)"}
+    QG ==>|"approved"| JA["Jira Adapter"]
+    QG -->|"needs review"| HR["Human Review"] --> JA
+    QG -->|"rejected + feedback"| ORCH
+    JA ==> JIRA["Jira"]
+    ENG["Engineers"] <-->|"work tickets"| JIRA
+
+    DA -.->|"task lifecycle events"| BUS[/"Event Bus"/]
+    JIRA -.->|"webhooks"| BUS
+    BUS -.->|"consume"| PA
+    PA -->|"reconcile"| LEDGER]]></ac:plain-text-body>
+</ac:structured-macro>
+
+<table>
+  <tbody>
+    <tr><th>Component</th><th>Responsibility</th></tr>
+    <tr><td>Product Agent</td><td>Grill requirements, decompose into epic DAG, plan against current status, re-plan on change</td></tr>
+    <tr><td>Orchestrator</td><td>A2A routing, retries, idempotency, dispatch policy, audit — no LLM reasoning in the reliability path</td></tr>
+    <tr><td>Domain Agent</td><td>Expand one epic into enriched <strong>issue drafts</strong> (AC, estimates, links, components), emit lifecycle events</td></tr>
+    <tr><td>Quality Gate</td><td>Deterministic checks on drafts: schema validation, duplicate detection, AC presence, dependency sanity</td></tr>
+    <tr><td>Jira Adapter</td><td>Promote approved drafts to Jira; the only component holding Jira write credentials</td></tr>
+    <tr><td>Work Ledger</td><td>Epic DAG with cross-domain dependency edges, issue drafts, Jira refs, append-only event log</td></tr>
+    <tr><td>Event Bus</td><td>Transport for agent lifecycle events and Jira webhook events</td></tr>
+    <tr><td>Knowledge Layer</td><td>Signed design docs + per-domain Context Packs (versioned, owned)</td></tr>
+    <tr><td>Observability</td><td>Traces per agent task, draft-quality evals, cost/latency, promotion-rate metrics</td></tr>
+    <tr><td>Jira</td><td>System of record for epics, issues, and status</td></tr>
+  </tbody>
+</table>
+
+<h1>Data Model</h1>
+
+<h2>Epic record</h2>
+<ac:structured-macro ac:name="expand" ac:schema-version="1">
+  <ac:parameter ac:name="title">Field reference — Epic</ac:parameter>
+  <ac:rich-text-body>
+    <table>
+      <tbody>
+        <tr><th>Field</th><th>Type</th><th>Description</th></tr>
+        <tr><td><code>epic_id</code></td><td>string</td><td>Unique identifier (e.g., <code>E-0012</code>)</td></tr>
+        <tr><td><code>requirement_id</code></td><td>string</td><td>Source design doc / requirement reference</td></tr>
+        <tr><td><code>domain</code></td><td>string</td><td>Owning domain (e.g., payments, platform, data)</td></tr>
+        <tr><td><code>summary</code></td><td>string</td><td>One-line epic summary</td></tr>
+        <tr><td><code>acceptance_criteria</code></td><td>string[]</td><td>Epic-level acceptance criteria</td></tr>
+        <tr><td><code>depends_on</code></td><td>string[]</td><td>Epic IDs that must complete first (cross-domain allowed)</td></tr>
+        <tr><td><code>status</code></td><td>enum</td><td>draft, dispatched, decomposed, in_progress, blocked, done, invalidated</td></tr>
+        <tr><td><code>jira_epic_key</code></td><td>string</td><td>Jira key once created</td></tr>
+        <tr><td><code>doc_version</code></td><td>string</td><td>Version of the design doc this epic derives from</td></tr>
+      </tbody>
+    </table>
+  </ac:rich-text-body>
+</ac:structured-macro>
+
+<ac:structured-macro ac:name="code" ac:schema-version="1">
+  <ac:parameter ac:name="title">Example epic record</ac:parameter>
+  <ac:parameter ac:name="language">json</ac:parameter>
+  <ac:plain-text-body><![CDATA[{
+  "epic_id": "E-0012",
+  "requirement_id": "REQ-2026-014",
+  "domain": "payments",
+  "summary": "Settlement ledger for split payouts",
+  "depends_on": ["E-0007"],
+  "status": "dispatched",
+  "jira_epic_key": "PAYM-300",
+  "doc_version": "v3"
+}]]></ac:plain-text-body>
+</ac:structured-macro>
+
+<h2>Issue draft</h2>
+<p>Domain Agents never write to Jira directly. They produce drafts — first-class entities with their own lifecycle, reviews, and confidence scores — and Jira creation is an explicit promotion step.</p>
+<p>Draft lifecycle:&nbsp;
+<ac:structured-macro ac:name="status" ac:schema-version="1"><ac:parameter ac:name="colour">Grey</ac:parameter><ac:parameter ac:name="title">GENERATED</ac:parameter></ac:structured-macro>&nbsp;→&nbsp;
+<ac:structured-macro ac:name="status" ac:schema-version="1"><ac:parameter ac:name="colour">Blue</ac:parameter><ac:parameter ac:name="title">VALIDATED</ac:parameter></ac:structured-macro>&nbsp;→&nbsp;
+<ac:structured-macro ac:name="status" ac:schema-version="1"><ac:parameter ac:name="colour">Yellow</ac:parameter><ac:parameter ac:name="title">NEEDS REVIEW</ac:parameter></ac:structured-macro>&nbsp;→&nbsp;
+<ac:structured-macro ac:name="status" ac:schema-version="1"><ac:parameter ac:name="colour">Green</ac:parameter><ac:parameter ac:name="title">APPROVED</ac:parameter></ac:structured-macro>&nbsp;/&nbsp;
+<ac:structured-macro ac:name="status" ac:schema-version="1"><ac:parameter ac:name="colour">Red</ac:parameter><ac:parameter ac:name="title">REJECTED</ac:parameter></ac:structured-macro>&nbsp;→&nbsp;
+<ac:structured-macro ac:name="status" ac:schema-version="1"><ac:parameter ac:name="colour">Green</ac:parameter><ac:parameter ac:name="title">PROMOTED</ac:parameter></ac:structured-macro></p>
+<ac:structured-macro ac:name="expand" ac:schema-version="1">
+  <ac:parameter ac:name="title">Field reference — Issue draft</ac:parameter>
+  <ac:rich-text-body>
+    <table>
+      <tbody>
+        <tr><th>Field</th><th>Type</th><th>Description</th></tr>
+        <tr><td><code>draft_id</code></td><td>string</td><td>Unique identifier</td></tr>
+        <tr><td><code>epic_id</code></td><td>string</td><td>Parent epic</td></tr>
+        <tr><td><code>issue_type</code></td><td>string</td><td>story, task, bug, spike</td></tr>
+        <tr><td><code>title</code> / <code>description</code></td><td>string</td><td>Generated content</td></tr>
+        <tr><td><code>acceptance_criteria</code></td><td>string[]</td><td>Given/when/then, with test hints</td></tr>
+        <tr><td><code>labels</code> / <code>components</code></td><td>string[]</td><td>Jira metadata</td></tr>
+        <tr><td><code>estimate_points</code></td><td>int</td><td>Agent estimate (advisory; see open questions)</td></tr>
+        <tr><td><code>confidence</code></td><td>float</td><td>Agent self-assessed confidence; drives the promotion gate</td></tr>
+        <tr><td><code>status</code></td><td>enum</td><td>generated, validated, needs_review, approved, rejected, promoted</td></tr>
+        <tr><td><code>jira_key</code></td><td>string</td><td>Set on promotion</td></tr>
+      </tbody>
+    </table>
+  </ac:rich-text-body>
+</ac:structured-macro>
+
+<h2>Issue reference</h2>
+<p>Once promoted, the ledger tracks references only — never mirrored issue content.</p>
+<ac:structured-macro ac:name="expand" ac:schema-version="1">
+  <ac:parameter ac:name="title">Field reference — Issue reference</ac:parameter>
+  <ac:rich-text-body>
+    <table>
+      <tbody>
+        <tr><th>Field</th><th>Type</th><th>Description</th></tr>
+        <tr><td><code>epic_id</code></td><td>string</td><td>Parent epic</td></tr>
+        <tr><td><code>draft_id</code></td><td>string</td><td>Originating draft (audit chain)</td></tr>
+        <tr><td><code>jira_key</code></td><td>string</td><td>Jira issue key</td></tr>
+        <tr><td><code>status</code></td><td>string</td><td>Last known Jira status (cache, refreshed by webhook)</td></tr>
+        <tr><td><code>last_synced_at</code></td><td>timestamp</td><td>Last webhook/reconcile update</td></tr>
+      </tbody>
+    </table>
+  </ac:rich-text-body>
+</ac:structured-macro>
+
+<h2>Agent task</h2>
+<p>Every dispatch is recorded with enough to reproduce it. <code>doc_version</code> + <code>context_pack_version</code> + <code>input_hash</code> is what makes "why did the agent produce this?" answerable six months later, and what lets eval tooling attribute draft quality to a specific pack version.</p>
+<ac:structured-macro ac:name="expand" ac:schema-version="1">
+  <ac:parameter ac:name="title">Field reference — Agent task</ac:parameter>
+  <ac:rich-text-body>
+    <table>
+      <tbody>
+        <tr><th>Field</th><th>Type</th><th>Description</th></tr>
+        <tr><td><code>task_id</code></td><td>string</td><td>Unique identifier</td></tr>
+        <tr><td><code>a2a_task_id</code></td><td>string</td><td>Correlation with the A2A task lifecycle</td></tr>
+        <tr><td><code>agent_id</code></td><td>string</td><td>Executing Domain Agent (agent registry / agent card)</td></tr>
+        <tr><td><code>epic_id</code></td><td>string</td><td>Epic worked on</td></tr>
+        <tr><td><code>doc_version</code></td><td>string</td><td>Design doc version the epic derives from</td></tr>
+        <tr><td><code>context_pack_version</code></td><td>string</td><td>Context Pack version pinned for this run</td></tr>
+        <tr><td><code>state</code></td><td>enum</td><td>submitted, working, completed, failed</td></tr>
+        <tr><td><code>input_hash</code> / <code>output_hash</code></td><td>string</td><td>Reproducibility and change detection</td></tr>
+        <tr><td><code>started_at</code> / <code>completed_at</code></td><td>timestamp</td><td>Timing</td></tr>
+      </tbody>
+    </table>
+  </ac:rich-text-body>
+</ac:structured-macro>
+
+<h2>Dependency edges</h2>
+<ac:structured-macro ac:name="note" ac:schema-version="1">
+  <ac:rich-text-body>
+    <p>Dependencies exist at two levels and must not be conflated. A model with only issue-level dependencies cannot support the Product Agent's planning role.</p>
+  </ac:rich-text-body>
+</ac:structured-macro>
+<ul>
+  <li><strong>Epic-level</strong> edges <code>(from_epic, to_epic, kind)</code> are the planning layer. Eligibility, unblock detection, change propagation, and critical-path estimation are all traversals over these. First-class ledger entities.</li>
+  <li><strong>Issue-level</strong> dependencies live on drafts as execution detail (<code>from_draft_id</code>, <code>to_issue_or_external_ref</code>, <code>blocking_reason</code>) and map to Jira issue links on promotion. The Product Agent does not plan over them.</li>
+</ul>
+
+<h2>Event envelope</h2>
+<p>All events — agent and Jira — share one envelope and are stored append-only, which gives replay, audit, and re-derivation of ledger state for free.</p>
+<ac:structured-macro ac:name="expand" ac:schema-version="1">
+  <ac:parameter ac:name="title">Field reference — Event envelope</ac:parameter>
+  <ac:rich-text-body>
+    <table>
+      <tbody>
+        <tr><th>Field</th><th>Type</th><th>Description</th></tr>
+        <tr><td><code>event_id</code></td><td>string</td><td>Unique, monotonic</td></tr>
+        <tr><td><code>type</code></td><td>string</td><td>e.g., epic.dispatched, agent.task.completed, jira.issue.transitioned, requirement.changed</td></tr>
+        <tr><td><code>source</code></td><td>string</td><td>product-agent, payments-agent, jira-webhook</td></tr>
+        <tr><td><code>entity_id</code></td><td>string</td><td>Epic ID, draft ID, or Jira key</td></tr>
+        <tr><td><code>payload</code></td><td>object</td><td>Type-specific body</td></tr>
+        <tr><td><code>ts</code></td><td>timestamp</td><td>Event time</td></tr>
+      </tbody>
+    </table>
+  </ac:rich-text-body>
+</ac:structured-macro>
+
+<h1>Workflow</h1>
+
+<h2>1. Intake and checkpoint</h2>
+<ol>
+  <li>A raw requirement enters a <strong>grill session</strong>: the Product Agent interrogates the requester — scope, non-goals, cross-domain implications, ambiguities</li>
+  <li>The session output is a drafted design doc; a human edits and <strong>signs</strong> it</li>
+  <li>The signed doc is versioned into the Knowledge Layer</li>
+</ol>
+
+<h2>2. Decomposition</h2>
+<ol>
+  <li>Product Agent decomposes the signed doc into domain-scoped epics</li>
+  <li>Cross-domain dependencies are made explicit as DAG edges</li>
+  <li>The DAG is written to the Work Ledger; <code>epic.created</code> events are emitted</li>
+</ol>
+
+<h2>3. Dispatch</h2>
+<ol>
+  <li>Product Agent queries the ledger for epics whose dependencies are satisfied</li>
+  <li>Eligible epics are handed to the <strong>Orchestrator</strong>, which dispatches A2A tasks — owning routing, retries with backoff, and idempotency on <code>epic_id + doc_version</code></li>
+  <li>The domain Context Pack is injected with the task; its version is recorded on the Agent Task record</li>
+</ol>
+
+<h2>4. Execution</h2>
+<ol>
+  <li>Domain Agent expands the epic into <strong>issue drafts</strong>, written to the ledger — not to Jira</li>
+  <li>Enrichment: acceptance criteria, estimates, links, components, labels — grounded in the Context Pack; each draft carries a confidence score</li>
+  <li><code>agent.task.completed</code> is emitted with draft IDs and input/output hashes</li>
+</ol>
+
+<h2>5. Quality gate and promotion</h2>
+<ol>
+  <li>Deterministic checks run on each draft: schema validation, duplicate detection against existing Jira issues, AC presence, dependency sanity</li>
+  <li>Drafts passing checks <strong>and</strong> above the auto-approve confidence threshold are approved automatically; the rest go to human review (PM / EM / tech lead)</li>
+  <li>The <strong>Jira Adapter</strong> — the only principal with Jira write credentials — creates issues for approved drafts and links keys back to the ledger</li>
+  <li>Rejected drafts return to the Orchestrator with reviewer feedback for a targeted re-run</li>
+</ol>
+
+<h2>6. Feedback and reconciliation</h2>
+<ol>
+  <li>Jira webhooks publish all status transitions (human and agent-caused) to the Event Bus</li>
+  <li>Product Agent consumes events, updates ledger refs, and: dispatches newly unblocked epics, flags drift between agent claims and Jira state, surfaces blocked critical-path epics to humans</li>
+</ol>
+
+<h2>Requirement changes mid-flight</h2>
+<ol>
+  <li>Product Agent re-decomposes against the new doc version</li>
+  <li>New DAG is diffed against the ledger</li>
+  <li>Epics invalidated by the change are marked invalidated; affected dispatched work is flagged for human review — <strong>the system never silently deletes Jira issues</strong></li>
+  <li><code>requirement.changed</code> events capture the diff for audit</li>
+</ol>
+<p>The append-only event log makes this a re-derivation rather than a forensic exercise. This capability is the strongest argument for shared state over message-passing: in a mesh, this history lives nowhere.</p>
+
+<h1>Write Gating and the Trust Dial</h1>
+<ac:structured-macro ac:name="warning" ac:schema-version="1">
+  <ac:rich-text-body>
+    <p><strong>Gated writes are the v1 posture, not the permanent architecture.</strong> Without stating this explicitly, the v1 gate fossilizes and the system becomes a draft generator with a manual bottleneck forever.</p>
+  </ac:rich-text-body>
+</ac:structured-macro>
+<ol>
+  <li><strong>v1</strong>: all drafts pass human review before Jira creation (auto-approve threshold effectively 1.0)</li>
+  <li><strong>Ratchet</strong>: as promotion-rate and human-override metrics accumulate per domain, the threshold is lowered for domains where reviewers consistently approve unchanged</li>
+  <li><strong>Target</strong>: high-confidence drafts promote automatically; review effort concentrates on low-confidence and novel work</li>
+</ol>
+<p>Two human checkpoints remain regardless of threshold: the <strong>grill session</strong> at intake (catches wrong decomposition before any agent work is spent — end-stage review cannot do this) and the <strong>promotion gate</strong> at output (catches bad issues). They guard different failure modes; neither substitutes for the other.</p>
+
+<h1>Status Semantics</h1>
+<table>
+  <tbody>
+    <tr><th>Signal</th><th>Source</th><th>Trusted for</th></tr>
+    <tr><td>Agent lifecycle events</td><td>Domain Agents</td><td>Agent task progress (decompose/enrich/draft)</td></tr>
+    <tr><td>Jira webhooks</td><td>Jira</td><td>Work status (the only truth)</td></tr>
+    <tr><td>Ledger status field</td><td>Derived</td><td>Planning queries; rebuilt from events</td></tr>
+  </tbody>
+</table>
+<p><strong>Drift detection:</strong> if an agent reports completed but expected Jira keys are absent or in unexpected states after a grace window, the Product Agent raises an alert rather than trusting either side.</p>
+
+<h1>Observability</h1>
+<table>
+  <tbody>
+    <tr><th>Signal</th><th>Purpose</th></tr>
+    <tr><td>Traces per Agent Task (correlated on <code>a2a_task_id</code>)</td><td>Debugging, latency attribution</td></tr>
+    <tr><td>Draft-quality evals keyed on <code>context_pack_version</code></td><td>Attribute issue quality to pack versions; drives pack freshness</td></tr>
+    <tr><td>Promotion rate + human-override rate per domain</td><td>The metrics that move the trust dial</td></tr>
+    <tr><td>Cost per epic / per domain</td><td>Budget and model-choice decisions</td></tr>
+  </tbody>
+</table>
+<ac:structured-macro ac:name="note" ac:schema-version="1">
+  <ac:rich-text-body>
+    <p><strong>Transport note:</strong> v1 may replace the Event Bus with a Jira sync worker writing directly to the ledger. Acceptable with a single consumer (the Product Agent); revisit when a second consumer appears.</p>
+  </ac:rich-text-body>
+</ac:structured-macro>
+
+<h1>Security Considerations</h1>
+<h2>Least privilege per agent</h2>
+<p>Domain Agents hold <strong>no Jira credentials at all</strong> — the draft/promotion split concentrates Jira write access in one auditable principal.</p>
+<table>
+  <tbody>
+    <tr><th>Principal</th><th>Jira scope</th><th>Ledger scope</th></tr>
+    <tr><td>Product Agent</td><td>Read-only</td><td>Read/write epics + DAG</td></tr>
+    <tr><td>Orchestrator</td><td>n/a</td><td>Read/write task records</td></tr>
+    <tr><td>Domain Agent</td><td>None</td><td>Append drafts + events only</td></tr>
+    <tr><td>Jira Adapter</td><td>Create/update in approved projects</td><td>Read approved drafts, write refs</td></tr>
+    <tr><td>Webhook/sync consumer</td><td>Read</td><td>Append events only</td></tr>
+  </tbody>
+</table>
+<h2>Credentials</h2>
+<ul>
+  <li>Jira tokens are per-service accounts, scoped per project, rotated via admin tooling</li>
+  <li>A2A task payloads carry no credentials</li>
+  <li>Context Packs may contain internal architecture detail — access mirrors domain team membership</li>
+</ul>
+<h2>Auditability</h2>
+<p>Every issue created by an agent is traceable: <code>jira_key → draft_id → epic_id → requirement_id → doc_version → grill session</code>. The event log is the audit trail.</p>
+
+<h1>Comparison: Hub-and-Spoke + Shared State vs. Agent Mesh</h1>
+<table>
+  <tbody>
+    <tr><th>Aspect</th><th>Hub-and-spoke + ledger/events (this design)</th><th>Full A2A mesh</th></tr>
+    <tr><td>Status awareness</td><td>Event stream + Jira webhooks; always current</td><td>Agent self-reports; drifts from Jira</td></tr>
+    <tr><td>Cross-domain coordination</td><td>DAG edges, mediated by Product Agent</td><td>Peer negotiation; emergent, hard to debug</td></tr>
+    <tr><td>Communication paths</td><td>N (one per agent)</td><td>N²</td></tr>
+    <tr><td>Replay / audit</td><td>Append-only event log</td><td>No central history</td></tr>
+    <tr><td>Requirement change handling</td><td>Diff + re-derivation</td><td>Re-broadcast and hope</td></tr>
+    <tr><td>Adding a domain</td><td>Register one agent</td><td>Wire to all peers</td></tr>
+    <tr><td>A2A protocol</td><td>Used as agent contract</td><td>Used as contract <em>and</em> topology</td></tr>
+  </tbody>
+</table>
+
+<h1>Failure Modes</h1>
+<table>
+  <tbody>
+    <tr><th>Failure</th><th>Handling</th></tr>
+    <tr><td>Domain Agent task fails</td><td>A2A failed state; Orchestrator retries with backoff, then flags for human</td></tr>
+    <tr><td>Webhook delivery gap</td><td>Periodic reconcile job diffs Jira state against ledger refs</td></tr>
+    <tr><td>Stale Context Pack</td><td>Surfaced via issue-quality feedback; pack versions are pinned per dispatch for reproducibility</td></tr>
+    <tr><td>Quality gate rejects en masse</td><td>Likely a bad pack or doc version — flag the version via agent task correlation, not the agent</td></tr>
+    <tr><td>Duplicate dispatch</td><td>Epic dispatch is idempotent on <code>epic_id + doc_version</code></td></tr>
+    <tr><td>Circular dependencies in DAG</td><td>Rejected at decomposition; grill session resolves</td></tr>
+  </tbody>
+</table>
+
+<h1>Open Questions</h1>
+<ac:task-list>
+  <ac:task><ac:task-status>incomplete</ac:task-status><ac:task-body>Initial auto-approve confidence threshold and the ratchet criteria for lowering it per domain</ac:task-body></ac:task>
+  <ac:task><ac:task-status>incomplete</ac:task-status><ac:task-body>Granularity of Context Packs: per domain vs. per service</ac:task-body></ac:task>
+  <ac:task><ac:task-status>incomplete</ac:task-status><ac:task-body>Whether estimates should be agent-generated at all, or left to humans during sprint planning</ac:task-body></ac:task>
+  <ac:task><ac:task-status>incomplete</ac:task-status><ac:task-body>Retention policy for the event log (replay window vs. storage cost)</ac:task-body></ac:task>
+  <ac:task><ac:task-status>incomplete</ac:task-status><ac:task-body>Whether the grill session should support async / multi-stakeholder mode for large requirements</ac:task-body></ac:task>
+</ac:task-list>
+
+<h1>Related Documentation</h1>
+<ul>
+  <li>Architecture diagram (mermaid source): agent_system_design_v2.mermaid</li>
+  <li>ER model, sequence diagram, component flowchart (appendix diagrams)</li>
+  <li>A2A protocol specification (agent cards, task lifecycle)</li>
+  <li>Jira webhook configuration guide</li>
+  <li>Context Pack authoring guide (per domain)</li>
+</ul>
